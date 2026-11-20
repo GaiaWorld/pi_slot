@@ -12,10 +12,10 @@ categories = ["data-structures", "memory-management", "caching"]
 
 
 [dependencies]
-pi_arr = "0.32"
+pi_arr = "0.33"
 pi_share = "2.1"
 crossbeam-utils = "0.8"
-pi_key = "0.3"
+pi_key = "0.4"
 
 [features]
 default = []

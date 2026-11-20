@@ -670,6 +670,13 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     }
 }
 impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
+    /// 通过共享引用插入值，并把低 N 位业务数据写入键版本；link 默认为零。
+    /// bits 必须落在低 N 位范围内，否则 panic；仅分配新索引时设置 bits，空闲槽复用同样覆盖。
+    /// 返回已发布键；值或键转换失败时按内部认领回滚规则处理。
+    pub fn insert_with_version_bits(&self, value: T, link: u64, bits: u32) -> K {
+        let data = self.insert_with_bits(bits, link, |_| value);
+        K::from(data)
+    }
     // bits 为完整初始低 N 位，link 为初始用户 link，f 接收预定完整元数据并构造 T；返回已发布元数据，不执行 K 转换。越界、耗尽及 f panic 均不得发布值；认领后失败消耗预定代际。f 在发布前执行且允许重入，封装层必须在 f 内预计算并校验对外 K；提交重写全部 bits，不继承 FREE 业务状态。
     pub(crate) fn insert_with_bits(
         &self,
