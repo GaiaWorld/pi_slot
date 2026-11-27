@@ -674,7 +674,6 @@ impl Frame {
     }
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn concurrent_reader_sees_only_fully_initialized_first_publication() {
     use std::sync::mpsc;
@@ -717,7 +716,6 @@ fn concurrent_reader_sees_only_fully_initialized_first_publication() {
     });
 }
 
-#[cfg(not(feature = "rc"))]
 fn wait_claim<'a>(
     map: &'a GuardedSlotMap<DefaultKey, Frame>,
     key: DefaultKey,
@@ -739,7 +737,6 @@ fn wait_claim<'a>(
     }
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn concurrent_reuse_publishes_new_value_nonzero_link_and_complete_bits() {
     use std::sync::mpsc;
@@ -792,7 +789,6 @@ fn concurrent_reuse_publishes_new_value_nonzero_link_and_complete_bits() {
 fn release_acquire_publishes_non_atomic_value_link_and_bits_each_round() {
     let map = GuardedSlotMap::<DefaultKey, Frame>::new();
     let key = map.insert(Frame::new(0), 0);
-    #[cfg(not(feature = "rc"))]
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             for n in 1..=128 {
@@ -810,25 +806,9 @@ fn release_acquire_publishes_non_atomic_value_link_and_bits_each_round() {
         }
         reader.join().unwrap();
     });
-    #[cfg(feature = "rc")]
-    for n in 1..=128 {
-        let mut writer = map.try_get(key, 0).unwrap();
-        *writer.value_mut() = Frame::new(n);
-        writer.set_link(n);
-        writer.set_bits(1);
-        drop(writer);
-        let mut reader = map.try_get(key, 1).unwrap();
-        assert_eq!(*reader.value(), Frame::new(n));
-        assert_eq!(
-            (reader.link(), reader.original_bits(), reader.bits()),
-            (n, 1, 1)
-        );
-        reader.set_bits(0);
-    }
     assert_eq!(map.try_get(key, 0).unwrap().value().sequence, 128);
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn two_competitors_have_one_winner_held_until_both_attempts_finish() {
     use std::sync::mpsc;

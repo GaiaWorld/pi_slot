@@ -122,8 +122,10 @@ main() {
         concurrent_length_stays_bounded_by_successful_insertions
         small_mpmc_transfers_unique_keys_before_shared_removal
         parallel_insert_and_iteration_publish_complete_strings
+        growth_preserves_existing_borrows_and_writers
     )
     local -a lib_required=(
+        retry_error_comes_from_last_try_update_callback
         claim_cas_failure_reports_actual_claimed_without_retry
         claim_cas_failure_reports_actual_bits_without_retry
         claim_cas_failure_reports_actual_next_generation_without_retry
@@ -144,7 +146,7 @@ main() {
                 slot_map) required=("${slot_map_required[@]}") ;;
             esac
             args=(cargo +"$toolchain" test --locked -Zbuild-std --target "$target"
-                --no-default-features "${suite_args[@]}" "${profile_args[@]}")
+                "${suite_args[@]}" "${profile_args[@]}")
             listing="$run_dir/$profile-$suite-list.log"
             output="$run_dir/$profile-$suite-test.log"
             if logged "$listing" timeout --verbose --kill-after=10s "$suite_timeout" "${args[@]}" -- --list --format=pretty; then
@@ -166,7 +168,7 @@ main() {
                     failed=1
                 fi
             done
-            # No filters, rc, include-ignored, or nocapture: pretty result lines
+            # No filters, include-ignored, or nocapture: pretty result lines
             # remain parseable; a declared ignored test makes validation fail.
             if logged "$output" timeout --verbose --kill-after=10s "$suite_timeout" "${args[@]}" -vv -- --test-threads=4 --format=pretty; then
                 if verify_execution "$listing" "$output"; then
@@ -204,7 +206,7 @@ set -e
 if (( final_codes[0] != 0 || final_codes[1] != 0 )); then rc=74; fi
 if (( rc == 0 )); then
     # All tee processes have exited and closed their logs before this message.
-    printf 'TSAN_RESULT=PASS (lib/guarded/slot_map, default debug/release; all logs closed)\n'
+    printf 'TSAN_RESULT=PASS (lib/guarded/slot_map, debug/release; all logs closed)\n'
 else
     printf 'TSAN_RESULT=NOT_PASSED exit=%s\n' "$rc" >&2
 fi

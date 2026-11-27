@@ -26,18 +26,15 @@ mod private_tests;
 mod inner;
 
 use crossbeam_utils::CachePadded;
-use pi_arr::SegmentedArr as Arr;
+use pi_arr::Arr;
 pub use pi_key::{DefaultKey, Key, KeyData};
-use pi_share::ShareU32;
-pub use pi_share::ShareU64;
-use pi_share::ShareUsize;
 use std::cell::UnsafeCell;
 use std::fmt::{self, Debug, Formatter};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 use std::ptr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // 新索引的排他上限；保留原有边界余量。
 const MAX_ENTRIES: usize = u32::MAX as usize - 32;
@@ -48,17 +45,16 @@ const NULL: u64 = u32::MAX as u64;
 #[repr(C)]
 struct Slot<T, const N: u32 = 0> {
     // FREE 时为下一空闲槽完整标识，LIVE 时为用户 link；地址不随复用改变。
-    link: ShareU64,
+    link: AtomicU64,
     // 由版本占用位决定是否初始化的值存储；不隐含共享可变访问许可。
     entry: UnsafeCell<MaybeUninit<T>>,
     // 低 N 位为用户 bits，第 N 位为 LIVE，其余位与占用位共同形成代际。
-    version: ShareU32,
+    version: AtomicU32,
 }
 
 // SAFETY: 发布 LIVE 前初始化 T；共享修改和删除由调用者保证排他。
-// 元组约束检查实际 ShareU32 的 Sync，上游特征合并不能放宽此条件。
 // SlotMap 的线程特征由真实字段推导，不添加无条件实现。
-unsafe impl<T: Send + Sync, const N: u32> Sync for Slot<T, N> where (T, ShareU32): Sync {}
+unsafe impl<T: Send + Sync, const N: u32> Sync for Slot<T, N> {}
 
 impl<T, const N: u32> Slot<T, N> {
     // self 可未初始化；返回值存储的裸指针，解引用前必须另证 LIVE 与排他条件。
@@ -70,9 +66,9 @@ impl<T, const N: u32> Default for Slot<T, N> {
     // 返回版本为零、link 为空、T 尚未初始化的槽，不构造 T。
     fn default() -> Self {
         Self {
-            link: ShareU64::new(NULL),
+            link: AtomicU64::new(NULL),
             entry: UnsafeCell::new(MaybeUninit::uninit()),
-            version: ShareU32::new(0),
+            version: AtomicU32::new(0),
         }
     }
 }
@@ -118,15 +114,15 @@ fn checked_key<K: Key>(index: u32, version: u32) -> K {
 #[repr(C)]
 pub struct SlotMap<K: Key = DefaultKey, T = (), const N: u32 = 0> {
     // 空闲链头的完整索引与版本，NULL 表示空链；独立缓存行减少争用。
-    free_head: CachePadded<ShareU64>,
+    free_head: CachePadded<AtomicU64>,
     // 分段稳定地址存储；高水位范围内也可能存在尚未分配的洞。
     slots: Arr<Slot<T, N>>,
     // 累计成功插入次数；先计数后发布 LIVE，按 usize 回绕。
-    alloc: CachePadded<ShareUsize>,
+    alloc: CachePadded<AtomicUsize>,
     // 累计成功删除次数；先归还空闲链再计数，按 usize 回绕。
-    free: CachePadded<ShareUsize>,
+    free: CachePadded<AtomicUsize>,
     // 已认领新索引的高水位，不等同于已分配容量或实时存活数。
-    next_index: ShareU32,
+    next_index: AtomicU32,
     // 保持键类型及其自动特征关系，不存储实际键。
     key_type: PhantomData<K>,
 }
@@ -440,13 +436,13 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     /// 用键查询存活值及其用户 link；键无效或已删除时返回 None。
     /// key 为完整版本键；返回 (值共享引用, 用户 link 共享引用)，无效时返回 None。
     /// 不修改状态；共享插入可并行，删除与替换仍须遵守各自排他前提。
-    pub fn get(&self, key: K) -> Option<(&T, &ShareU64)> {
+    pub fn get(&self, key: K) -> Option<(&T, &AtomicU64)> {
         inner::map_get(self, key)
     }
     /// 独占借用存活值及其用户 link；键无效或已删除时返回 None。
     /// self 必须独占，key 为完整版本键；返回 (值可变引用, 用户 link 可变引用)。
     /// 无效键返回 None 且不修改状态；取得引用本身不修改值、版本或计数。
-    pub fn get_mut(&mut self, key: K) -> Option<(&mut T, &mut ShareU64)> {
+    pub fn get_mut(&mut self, key: K) -> Option<(&mut T, &mut AtomicU64)> {
         inner::map_get_mut(self, key)
     }
     /// 通过共享引用取得值的可变引用和 link 的共享引用。
@@ -457,7 +453,7 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     #[allow(clippy::mut_from_ref)]
     /// key 为完整版本键；匹配时返回 (值可变引用, 用户 link 共享引用)，否则返回 None。
     /// 取得引用本身不修改状态；self 为共享表，排他性完全由调用者负责。
-    pub unsafe fn get_shared(&self, key: K) -> Option<(&mut T, &ShareU64)> {
+    pub unsafe fn get_shared(&self, key: K) -> Option<(&mut T, &AtomicU64)> {
         unsafe { inner::map_get_shared(self, key) }
     }
     /// 不验证键的边界和版本，返回值及 link 的共享引用。
@@ -465,7 +461,7 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     /// # Safety
     /// 键必须属于本表的已初始化存活槽；引用存活期间不得冲突修改或删除。
     /// key 为调用者保证有效的完整键；返回 (值共享引用, 用户 link 共享引用)，不修改状态。
-    pub unsafe fn get_unchecked(&self, key: K) -> (&T, &ShareU64) {
+    pub unsafe fn get_unchecked(&self, key: K) -> (&T, &AtomicU64) {
         unsafe { inner::map_get_unchecked(self, key) }
     }
     /// 不验证键的边界和版本，返回值及 link 的可变引用。
@@ -474,7 +470,7 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     /// 键必须属于本表的已初始化存活槽；调用者须持有表的独占借用。
     /// self 必须独占，key 为调用者保证有效的完整键；返回 (值可变引用, 用户 link 可变引用)。
     /// 取得引用本身不修改状态；本方法不提供无效键的恢复保证。
-    pub unsafe fn get_unchecked_mut(&mut self, key: K) -> (&mut T, &mut ShareU64) {
+    pub unsafe fn get_unchecked_mut(&mut self, key: K) -> (&mut T, &mut AtomicU64) {
         unsafe { inner::map_get_unchecked_mut(self, key) }
     }
     /// 不验证键的边界和版本，取得共享表中的可变值引用。
@@ -483,7 +479,7 @@ impl<K: Key, T, const N: u32> SlotMap<K, T, N> {
     /// 除键必须有效且存活外，还须满足 get_shared 的全部排他和引用生命周期前提。
     #[allow(clippy::mut_from_ref)]
     /// key 为调用者保证有效的完整键；返回 (值可变引用, 用户 link 共享引用)，不修改状态。
-    pub unsafe fn get_shared_unchecked(&self, key: K) -> (&mut T, &ShareU64) {
+    pub unsafe fn get_shared_unchecked(&self, key: K) -> (&mut T, &AtomicU64) {
         unsafe { inner::map_get_shared_unchecked(self, key) }
     }
     /// 删除存活键并返回值；键无效时返回 None。调用需要独占借用表。
@@ -592,7 +588,7 @@ impl<K: Key, T: Debug, const N: u32> Debug for SlotMap<K, T, N> {
         inner::map_fmt(self, formatter)
     }
 }
-/// 按索引扫描存活槽的共享迭代器；元素为 (K, (&T, &ShareU64))。
+/// 按索引扫描存活槽的共享迭代器；元素为 (K, (&T, &AtomicU64))。
 pub struct Iter<'a, K: Key, T, const N: u32 = 0> {
     // 所属表的共享借用，保证槽存储在借用期间存活。
     map: &'a SlotMap<K, T, N>,
@@ -602,7 +598,7 @@ pub struct Iter<'a, K: Key, T, const N: u32 = 0> {
     end: u32,
 }
 impl<'a, K: Key, T, const N: u32> Iterator for Iter<'a, K, T, N> {
-    type Item = (K, (&'a T, &'a ShareU64));
+    type Item = (K, (&'a T, &'a AtomicU64));
     /// self 为待继续扫描的迭代器；返回下一存活键及 (值引用, link 引用)，耗尽返回 None。
     /// 推进扫描位置，不修改表；自定义键转换失败时 panic，已越过的位置不回退。
     fn next(&mut self) -> Option<Self::Item> {
@@ -618,7 +614,7 @@ impl<'a, K: Key, T, const N: u32> Iterator for Iter<'a, K, T, N> {
         inner::iter_size_hint(self)
     }
 }
-/// 独占遍历存活槽的迭代器；元素为 (K, (&mut T, &mut ShareU64))。
+/// 独占遍历存活槽的迭代器；元素为 (K, (&mut T, &mut AtomicU64))。
 pub struct IterMut<'a, K: Key, T, const N: u32 = 0> {
     // 高水位前缀的独占分段迭代，确保各返回槽的可变借用互不重叠。
     slots: pi_arr::SegmentedIterMut<'a, Slot<T, N>>,
@@ -626,7 +622,7 @@ pub struct IterMut<'a, K: Key, T, const N: u32 = 0> {
     borrow: PhantomData<&'a mut SlotMap<K, T, N>>,
 }
 impl<'a, K: Key, T, const N: u32> Iterator for IterMut<'a, K, T, N> {
-    type Item = (K, (&'a mut T, &'a mut ShareU64));
+    type Item = (K, (&'a mut T, &'a mut AtomicU64));
     /// self 为待继续扫描的迭代器；返回下一存活键及 (值引用, link 引用)，耗尽返回 None。
     /// 推进扫描位置，不修改表；自定义键转换失败时 panic，已越过的位置不回退。
     fn next(&mut self) -> Option<Self::Item> {
@@ -718,7 +714,7 @@ impl<T, const N: u32> ClaimedSlot<'_, T, N> {
     }
 }
 impl<T, const N: u32> ClaimedSlot<'_, T, N> {
-    // link 为新用户数据；原子 Relaxed 写入，不创建 &mut ShareU64，允许迟到 FREE pop 读取；无用户回调。
+    // link 为新用户数据；原子 Relaxed 写入，不创建 &mut AtomicU64，允许迟到 FREE pop 读取；无用户回调。
     pub(crate) fn set_link(&mut self, link: u64) -> () {
         inner::claimed_set_link(self, link)
     }

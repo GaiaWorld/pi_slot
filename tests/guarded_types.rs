@@ -26,7 +26,6 @@ fn concrete_surface() {
     let _ = generic_surface::<2>;
 }
 
-#[cfg(not(feature = "rc"))]
 fn atomic_send_capability() {
     fn send<T: Send>() {}
     send::<SlotGuard<'static, DefaultKey, String>>();
@@ -36,6 +35,5 @@ fn atomic_send_capability() {
 #[test]
 fn type_surface_is_compiled_without_calling_helpers() {
     let _ = concrete_surface;
-    #[cfg(not(feature = "rc"))]
     let _ = atomic_send_capability;
 }

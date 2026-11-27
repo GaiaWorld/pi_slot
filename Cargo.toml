@@ -1,6 +1,6 @@
 [package]
 name = "pi_slot"
-version = "2.2.0"
+version = "2.2.1"
 authors = ["suncy <530739162@qq.com>"]
 edition = "2021"
 description = "Stable-address slot map with shared insertion"
@@ -12,14 +12,12 @@ categories = ["data-structures", "memory-management", "caching"]
 
 
 [dependencies]
-pi_arr = "0.33"
-pi_share = "2.1"
+pi_arr = "0.35"
 crossbeam-utils = "0.8"
 pi_key = "0.4"
 
 [features]
 default = []
-rc = ["pi_share/rc", "pi_arr/rc"]
 
 [dev-dependencies]
 pi_null = "0.2"

@@ -62,7 +62,7 @@ pub enum GuardedAccessError {
 ///     map.try_update(key, 0, |guard| guard.value())
 /// }
 /// ```
-/// guard 不可 Sync，即使 T 与默认原子可跨线程：
+/// guard 不可 Sync，即使 T 可跨线程：
 /// ```compile_fail,E0277
 /// #![feature(generic_const_exprs)]
 /// #![allow(incomplete_features)]
@@ -92,7 +92,7 @@ pub enum GuardedAccessError {
 /// CLAIMED 成功后唯一持有者；不自引用，不保存 T 或 link 裸引用。
 /// value/value_mut 的生命周期绑定 guard 借用；Drop 发布最终业务 bits 并清 CLAIMED。
 /// panic 不回滚值/link；forget 永久占用，最终表 Drop 仍销毁该 LIVE 值。
-/// Cell marker 使 guard 默认 !Sync；Send 由真实表引用、令牌及 K/原子能力推导，无宽泛手写实现。
+/// Cell marker 使 guard !Sync；Send 由真实表引用、令牌及 K/原子能力推导，无宽泛手写实现。
 pub struct SlotGuard<'a, K: Key, T, const N: u32 = 2>
 where
     [(); (N + 1) as usize]:,
@@ -211,7 +211,7 @@ where
     pub fn value_mut(&mut self) -> &mut T {
         guarded_inner::guard_value_mut(self)
     }
-    /// 返回用户 link 的 u64 快照，不暴露 &ShareU64 或 &mut ShareU64；允许内部迟到 FREE pop 原子读取。
+    /// 返回用户 link 的 u64 快照，不暴露 &AtomicU64 或 &mut AtomicU64；允许内部迟到 FREE pop 原子读取。
     pub fn link(&self) -> u64 {
         guarded_inner::guard_link(self)
     }

@@ -86,11 +86,11 @@ pub(super) fn map_with_capacity<'a, K: Key, T, const N: u32>(capacity: usize) ->
         "SlotMap capacity exceeds index limit"
     );
     SlotMap {
-        free_head: CachePadded::new(ShareU64::new(NULL)),
+        free_head: CachePadded::new(AtomicU64::new(NULL)),
         slots: Arr::with_capacity(capacity),
-        alloc: CachePadded::new(ShareUsize::new(0)),
-        free: CachePadded::new(ShareUsize::new(0)),
-        next_index: ShareU32::new(0),
+        alloc: CachePadded::new(AtomicUsize::new(0)),
+        free: CachePadded::new(AtomicUsize::new(0)),
+        next_index: AtomicU32::new(0),
         key_type: PhantomData,
     }
 }
@@ -148,12 +148,6 @@ pub(super) fn map_claim<'a, K: Key, T, const N: u32>(
                 return None;
             }
             if !predicate(index) {
-                return None;
-            }
-            // The rc backend updates from a saved value after the callback;
-            // reentry must not overwrite an index claimed by the callback.
-            #[cfg(feature = "rc")]
-            if map.next_index.load(Ordering::Relaxed) != index {
                 return None;
             }
             Some(index + 1)
@@ -302,7 +296,7 @@ pub(super) fn map_max<'a, K: Key, T, const N: u32>(map: &'a SlotMap<K, T, N>) ->
 
 pub(super) fn map_compact<'a, K: Key, T, const N: u32>(map: &'a mut SlotMap<K, T, N>) {
     let mut head = NULL;
-    let mut previous: Option<&mut ShareU64> = None;
+    let mut previous: Option<&mut AtomicU64> = None;
     for (index, slot) in map
         .slots
         .slice_mut(0..map.next_index.load(Ordering::Relaxed) as usize)
@@ -415,7 +409,7 @@ pub(super) fn map_find<'a, K: Key, T, const N: u32>(
 pub(super) fn map_get<'a, K: Key, T, const N: u32>(
     map: &'a SlotMap<K, T, N>,
     key: K,
-) -> Option<(&'a T, &'a ShareU64)> {
+) -> Option<(&'a T, &'a AtomicU64)> {
     let slot = map.find(key.data())?;
     // SAFETY: LIVE Acquire observes T; safe removal needs exclusive map.
     Some((unsafe { &*slot.value_ptr() }, &slot.link))
@@ -424,7 +418,7 @@ pub(super) fn map_get<'a, K: Key, T, const N: u32>(
 pub(super) fn map_get_mut<'a, K: Key, T, const N: u32>(
     map: &'a mut SlotMap<K, T, N>,
     key: K,
-) -> Option<(&'a mut T, &'a mut ShareU64)> {
+) -> Option<(&'a mut T, &'a mut AtomicU64)> {
     let data = key.data();
     map.find(data)?;
     let slot = map.slots.get_mut(data.index() as usize)?;
@@ -438,7 +432,7 @@ pub(super) fn map_get_mut<'a, K: Key, T, const N: u32>(
 pub(super) unsafe fn map_get_shared<'a, K: Key, T, const N: u32>(
     map: &'a SlotMap<K, T, N>,
     key: K,
-) -> Option<(&'a mut T, &'a ShareU64)> {
+) -> Option<(&'a mut T, &'a AtomicU64)> {
     let slot = map.find(key.data())?;
     // SAFETY: caller excludes conflicting T accesses; permanent link shared.
     Some((unsafe { &mut *slot.value_ptr() }, &slot.link))
@@ -447,7 +441,7 @@ pub(super) unsafe fn map_get_shared<'a, K: Key, T, const N: u32>(
 pub(super) unsafe fn map_get_unchecked<'a, K: Key, T, const N: u32>(
     map: &'a SlotMap<K, T, N>,
     key: K,
-) -> (&'a T, &'a ShareU64) {
+) -> (&'a T, &'a AtomicU64) {
     // SAFETY: valid LIVE key required by caller.
     let slot = unsafe { map.slots.get_unchecked(key.data().index() as usize) };
     slot.version.load(Ordering::Acquire);
@@ -459,7 +453,7 @@ pub(super) unsafe fn map_get_unchecked<'a, K: Key, T, const N: u32>(
 pub(super) unsafe fn map_get_unchecked_mut<'a, K: Key, T, const N: u32>(
     map: &'a mut SlotMap<K, T, N>,
     key: K,
-) -> (&'a mut T, &'a mut ShareU64) {
+) -> (&'a mut T, &'a mut AtomicU64) {
     // SAFETY: caller supplies valid key, map is exclusive.
     let slot = map
         .slots
@@ -473,7 +467,7 @@ pub(super) unsafe fn map_get_unchecked_mut<'a, K: Key, T, const N: u32>(
 pub(super) unsafe fn map_get_shared_unchecked<'a, K: Key, T, const N: u32>(
     map: &'a SlotMap<K, T, N>,
     key: K,
-) -> (&'a mut T, &'a ShareU64) {
+) -> (&'a mut T, &'a AtomicU64) {
     // SAFETY: caller guarantees an allocated LIVE index in this map; the map
     // borrow retains the stable slot, with removal excluded by the caller.
     let slot = unsafe { map.slots.get_unchecked(key.data().index() as usize) };
@@ -625,7 +619,7 @@ pub(super) fn map_fmt<'a, K: Key, T: Debug, const N: u32>(
 
 pub(super) fn iter_next<'a, K: Key, T, const N: u32>(
     iter: &mut Iter<'a, K, T, N>,
-) -> Option<(K, (&'a T, &'a ShareU64))> {
+) -> Option<(K, (&'a T, &'a AtomicU64))> {
     while iter.next < iter.end {
         let index = iter.next;
         iter.next += 1;
@@ -650,7 +644,7 @@ pub(super) fn iter_size_hint<'a, K: Key, T, const N: u32>(
 
 pub(super) fn iter_mut_next<'a, K: Key, T, const N: u32>(
     iter: &mut IterMut<'a, K, T, N>,
-) -> Option<(K, (&'a mut T, &'a mut ShareU64))> {
+) -> Option<(K, (&'a mut T, &'a mut AtomicU64))> {
     for (index, slot) in iter.slots.by_ref() {
         let version = slot.version.load(Ordering::Acquire);
         if live::<N>(version) {

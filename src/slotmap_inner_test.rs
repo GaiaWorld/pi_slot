@@ -1,12 +1,8 @@
 //! Deterministic interleavings on the actual shell -> inner protocol paths.
 use super::*;
 use std::cell::{Cell, RefCell};
-#[cfg(feature = "rc")]
-use std::rc::Rc as Shared;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
-#[cfg(not(feature = "rc"))]
-use std::sync::Arc as Shared;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage {
@@ -28,7 +24,7 @@ thread_local! {
     static KEY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
-// Remove the callback before invoking it: same-thread rc reentry must not fire
+// Remove the callback before invoking it: same-thread reentry must not fire
 // the outer operation's hook. Catch and defer panic so a moved-out LIVE slot
 // can never unwind into map Drop before FREE/chain/count restoration.
 pub(super) fn pause(stage: Stage, value: u64) {
@@ -84,7 +80,6 @@ impl Drop for Installed {
     }
 }
 
-#[cfg(not(feature = "rc"))]
 fn interleave(operation: impl FnOnce() + Send, mut observe: impl FnMut(Stage, u64) + 'static) {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -114,13 +109,6 @@ fn interleave(operation: impl FnOnce() + Send, mut observe: impl FnMut(Stage, u6
         worker.join().expect("protocol worker succeeded");
     });
 }
-#[cfg(feature = "rc")]
-fn interleave(operation: impl FnOnce(), observe: impl FnMut(Stage, u64) + 'static) {
-    let installed = Installed::new(Box::new(observe));
-    operation();
-    installed.finish();
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct CountingKey(KeyData);
 impl From<KeyData> for CountingKey {
@@ -151,7 +139,7 @@ impl Key for CountingKey {
 }
 
 fn claim_race(change: u8) {
-    let map = Shared::new(SlotMap::<DefaultKey, u64, 3>::new());
+    let map = Arc::new(SlotMap::<DefaultKey, u64, 3>::new());
     let key = map.insert(41);
     let data = key.data();
     let identity = KeyData::new(data.index(), data.version() & !7);
@@ -160,7 +148,7 @@ fn claim_race(change: u8) {
         1 => ClaimMetadataError::BitsMismatch { actual_bits: 2 },
         _ => ClaimMetadataError::Stale,
     };
-    let phases = Shared::new(RefCell::new(Vec::new()));
+    let phases = Arc::new(RefCell::new(Vec::new()));
     // RefCell is deliberately only used by the observer, never sent to worker.
     let seen = phases.clone();
     let observed_map = map.clone();
@@ -232,9 +220,9 @@ fn late_pop_reads_live_arbitrary_link_then_rejects_old_head() {
         let mut initial = SlotMap::<DefaultKey, u64, 3>::new();
         let old_key = initial.insert(7);
         assert_eq!(initial.remove(old_key), Some(7));
-        let map = Shared::new(initial);
+        let map = Arc::new(initial);
         let old_head = map.free_head.load(Ordering::Acquire);
-        let seen = Shared::new(RefCell::new(Vec::new()));
+        let seen = Arc::new(RefCell::new(Vec::new()));
         let phases = seen.clone();
         let observer = map.clone();
         let worker = map.clone();
@@ -273,10 +261,10 @@ struct Payload {
 
 #[test]
 fn len_read_window_observes_old_free_then_new_alloc_without_underflow() {
-    let map = Shared::new(SlotMap::<DefaultKey, (), 3>::new());
+    let map = Arc::new(SlotMap::<DefaultKey, (), 3>::new());
     let observer = map.clone();
     let worker = map.clone();
-    let pauses = Shared::new(Cell::new(0));
+    let pauses = Arc::new(Cell::new(0));
     let seen = pauses.clone();
     interleave(
         move || {
@@ -367,7 +355,7 @@ fn hook_panic_is_deferred_until_removal_restores_storage_invariants() {
 #[test]
 fn claimed_remove_orders_move_free_link_count_without_callbacks_or_drops() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let map = Shared::new(SlotMap::<CountingKey, Payload, 3>::new());
+    let map = Arc::new(SlotMap::<CountingKey, Payload, 3>::new());
     let key = map.insert_with_link(
         Payload {
             id: 57,
@@ -377,7 +365,7 @@ fn claimed_remove_orders_move_free_link_count_without_callbacks_or_drops() {
     );
     let data = key.0;
     let identity = KeyData::new(data.index(), data.version() & !7);
-    let seen = Shared::new(RefCell::new(Vec::new()));
+    let seen = Arc::new(RefCell::new(Vec::new()));
     let phases = seen.clone();
     let observer = map.clone();
     let worker = map.clone();

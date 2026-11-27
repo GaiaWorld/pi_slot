@@ -1,10 +1,8 @@
-use pi_slot::{
-    CompareExchangeBitsError, DefaultKey, Key, KeyData, ReserveError, ShareU64, SlotMap,
-};
+use pi_slot::{CompareExchangeBitsError, DefaultKey, Key, KeyData, ReserveError, SlotMap};
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -83,25 +81,6 @@ fn rejected_reservation_does_not_construct_payload_or_consume_index() {
     assert_eq!((map.max(), map.len()), (0, 0));
 }
 
-#[cfg(feature = "rc")]
-#[test]
-fn rc_predicate_reentry_cannot_overwrite_initialized_slot() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let map = SlotMap::<DefaultKey, DropValue>::new();
-    let mut nested = None;
-    let result = map.try_insert_if(|index| {
-        assert_eq!(index, 0);
-        nested = Some(map.insert(DropValue(drops.clone())));
-        true
-    });
-    assert!(matches!(result, Err(ReserveError::IndexRejected)));
-    drop(result);
-    assert_eq!((map.max(), map.len()), (1, 1));
-    assert!(map.get(nested.unwrap()).is_some());
-    drop(map);
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-}
-
 #[test]
 fn writer_rollback_and_free_reuse_bypass_limit_without_statistics() {
     let mut map = SlotMap::<DefaultKey, String>::new();
@@ -167,7 +146,6 @@ fn forgotten_writer_is_an_empty_uncounted_safe_leak() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn fresh_index_cas_retry_rechecks_limits_one_and_two() {
     use std::sync::mpsc;
@@ -240,7 +218,6 @@ fn pi_key_preserves_full_generation_encoding() {
     }
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn concurrent_length_stays_bounded_by_successful_insertions() {
     use std::sync::mpsc;
@@ -291,24 +268,10 @@ fn concurrent_length_stays_bounded_by_successful_insertions() {
     );
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
-fn default_build_has_atomic_thread_traits() {
+fn slot_map_has_atomic_thread_traits() {
     fn assert_traits<T: Send + Sync>() {}
     assert_traits::<SlotMap<DefaultKey, String>>();
-}
-
-#[cfg(feature = "rc")]
-#[test]
-fn rc_build_is_not_sync() {
-    // Actual RC fields must prevent Sync; Send is not forbidden.
-    trait NotSync<A> {
-        fn check() {}
-    }
-    impl<T: ?Sized> NotSync<()> for T {}
-    struct SyncMarker;
-    impl<T: ?Sized + Sync> NotSync<SyncMarker> for T {}
-    let _ = <SlotMap<DefaultKey, String> as NotSync<_>>::check;
 }
 
 #[test]
@@ -386,7 +349,7 @@ fn all_link_apis_preserve_or_return_snapshots() {
     assert_eq!(map.get(alias).unwrap().1.load(Ordering::Relaxed), 0);
     let a = map.insert_with_link("a".into(), u64::MAX);
     let b = map.set_with_link("b".into(), 23);
-    let address = map.get(a).unwrap().1 as *const ShareU64;
+    let address = map.get(a).unwrap().1 as *const AtomicU64;
     map.get(a).unwrap().1.store(41, Ordering::Relaxed);
     assert_eq!(map.replace(a, "a2".into()), Ok("a".into()));
     assert_eq!(map.get(a).unwrap().1.load(Ordering::Relaxed), 41);
@@ -394,7 +357,7 @@ fn all_link_apis_preserve_or_return_snapshots() {
         map.replace_with_link(a, "a3".into(), 42),
         Ok(("a2".into(), 41))
     );
-    assert_eq!(address, map.get(a).unwrap().1 as *const ShareU64);
+    assert_eq!(address, map.get(a).unwrap().1 as *const AtomicU64);
     assert_eq!(map.remove_with_link(a), Some(("a3".into(), 42)));
     assert_eq!(
         map.replace_with_link(a, "rejected".into(), 77),
@@ -428,6 +391,16 @@ fn all_link_apis_preserve_or_return_snapshots() {
 }
 
 #[test]
+fn slot_links_use_std_atomic_u64() {
+    let mut map = SlotMap::<DefaultKey, ()>::new();
+    let key = map.insert(());
+    let (_, link): (_, &mut AtomicU64) = map.get_mut(key).unwrap();
+    *link = AtomicU64::new(42);
+    let (_, link): (_, &AtomicU64) = map.get(key).unwrap();
+    assert_eq!(link.load(Ordering::Relaxed), 42);
+}
+
+#[test]
 fn exclusive_field_replacement_keeps_free_link_initialized() {
     let drops = Arc::new(AtomicUsize::new(0));
     let mut map = SlotMap::<DefaultKey, DropValue>::new();
@@ -435,9 +408,9 @@ fn exclusive_field_replacement_keeps_free_link_initialized() {
     let b = map.insert(DropValue(drops.clone()));
     let old = std::mem::replace(map.get_mut(a).unwrap().0, DropValue(drops.clone()));
     drop(old);
-    *map.get_mut(b).unwrap().1 = ShareU64::new(29);
+    *map.get_mut(b).unwrap().1 = AtomicU64::new(29);
     for (_, tuple) in map.iter_mut() {
-        *tuple.1 = ShareU64::new(39);
+        *tuple.1 = AtomicU64::new(39);
     }
     assert_eq!(
         map.iter()
@@ -451,14 +424,6 @@ fn exclusive_field_replacement_keeps_free_link_initialized() {
     assert_eq!(map.get(reused).unwrap().1.load(Ordering::Relaxed), 49);
     drop(map);
     assert_eq!(drops.load(Ordering::SeqCst), 4);
-    #[cfg(feature = "rc")]
-    {
-        let _: ShareU64 = pi_share::atomic::AtomicCell::new(1u64);
-        assert_eq!(
-            std::mem::needs_drop::<ShareU64>(),
-            std::mem::needs_drop::<pi_share::atomic::AtomicCell<u64>>()
-        );
-    }
 }
 
 type KeyCallback = Option<(u8, Box<dyn FnOnce()>)>;
@@ -577,7 +542,6 @@ fn bits_cas_key_callbacks_cannot_overwrite_reentrant_changes_or_panic_mutations(
     }
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn small_mpmc_transfers_unique_keys_before_shared_removal() {
     use std::sync::{mpsc, Barrier};
@@ -956,15 +920,19 @@ fn empty_maintenance_and_truncation_remain_reusable() {
 }
 
 #[test]
-fn rc_and_default_growth_preserve_existing_borrows_and_writers() {
+fn growth_preserves_existing_borrows_and_writers() {
     let map = SlotMap::<DefaultKey, String, 1>::with_capacity(1);
-    let key = map.insert("stable".into());
-    let reference = map.get(key).unwrap().0;
+    let prefix_key = map.insert("prefix".into());
+    let bucket_key = map.insert("bucket".into());
+    let prefix = map.get(prefix_key).unwrap().0;
+    let bucket = map.get(bucket_key).unwrap().0;
     let writer = map.try_insert_if(|_| true).unwrap();
     for _ in 0..200 {
         map.insert("growth".into());
     }
-    assert_eq!(reference, "stable");
+    assert_eq!((prefix.as_str(), bucket.as_str()), ("prefix", "bucket"));
+    assert!(std::ptr::eq(prefix, map.get(prefix_key).unwrap().0));
+    assert!(std::ptr::eq(bucket, map.get(bucket_key).unwrap().0));
     let key = writer.insert("writer".into());
     assert_eq!(map[key], "writer");
 }
@@ -1013,7 +981,6 @@ fn public_custom_key_identity_and_index_panics() {
     assert_eq!(full[k], 8);
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
 fn parallel_insert_and_iteration_publish_complete_strings() {
     use std::sync::{atomic::AtomicBool, mpsc};

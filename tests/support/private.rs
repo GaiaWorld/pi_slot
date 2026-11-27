@@ -158,9 +158,12 @@ fn stale_pop_reads_arbitrary_live_link_but_cannot_publish_old_id() {
     }
     let stale = map.free_head.load(Ordering::Acquire);
     let slot = map.slots.get(stale as u32 as usize).unwrap();
-    let link_address = &slot.link as *const ShareU64;
+    let link_address = &slot.link as *const AtomicU64;
     let current = map.insert_with_link(8, 0xdead_beef_ffff_fffe);
-    assert_eq!(link_address, map.get(current).unwrap().1 as *const ShareU64);
+    assert_eq!(
+        link_address,
+        map.get(current).unwrap().1 as *const AtomicU64
+    );
     assert_eq!(slot.link.load(Ordering::Relaxed), 0xdead_beef_ffff_fffe);
     let arbitrary = slot.link.load(Ordering::Relaxed);
     assert_eq!(arbitrary, 0xdead_beef_ffff_fffe);
@@ -275,9 +278,8 @@ fn last_generation_writer_rollback_wraps_and_remains_reusable() {
     assert_eq!((fresh.data().index(), fresh.data().version()), (0, 1));
 }
 
-#[cfg(not(feature = "rc"))]
 #[test]
-fn retry_error_comes_from_last_fetch_update_callback() {
+fn retry_error_comes_from_last_try_update_callback() {
     use std::sync::mpsc;
     use std::time::Duration;
 

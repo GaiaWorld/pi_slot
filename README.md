@@ -33,16 +33,16 @@ try_insert_with_key(|key| -> Result<T, E> { ... }) 可返回业务错误。
 
 ~~~rust
 struct Slot<T, const N: u32 = 0> {
-    link: ShareU64,
+    link: AtomicU64,
     entry: UnsafeCell<MaybeUninit<T>>,
-    version: ShareU32,
+    version: AtomicU32,
 }
 struct SlotMap<K: Key, T, const N: u32 = 0> {
-    free_head: CachePadded<ShareU64>,
-    slots: SegmentedArr<Slot<T, N>>,
-    alloc: CachePadded<ShareUsize>,
-    free: CachePadded<ShareUsize>,
-    next_index: ShareU32,
+    free_head: CachePadded<AtomicU64>,
+    slots: Arr<Slot<T, N>>,
+    alloc: CachePadded<AtomicUsize>,
+    free: CachePadded<AtomicUsize>,
+    next_index: AtomicU32,
     key_type: PhantomData<K>,
 }
 ~~~
@@ -51,8 +51,9 @@ struct SlotMap<K: Key, T, const N: u32 = 0> {
 
 FREE link 是下一节点完整 index32/version32 标识，NULL=u32::MAX as u64；LIVE link 为任意用户位。迟到 pop 可以读到任意 LIVE 用户位；在完整版本循环前，旧 id 的 CAS 会失败。单次未完成摘链跨越目标槽完整代际循环的极端 ABA 不在支持范围内；这不仅是旧 key 再次匹配的限制，还涉及内部空闲链安全。CAS 成功前绝不解引用或校验 next 指向的槽，不另外采样下一槽版本重建链边。free_head Acquire/Release 发布边，version Release/Acquire 发布 T；用户 link 额外同步由用户选择内存序。
 
-新索引通过 fetch_update 饱和认领：回调先检查上限与 predicate，返回 Some(index+1) 并成功推进高水位后，才分配稳定空壳。高水位内暂时可能有尚未分配的槽位，不能仅凭 index < max 使用无检查访问。所有键转换/校验在写 T 之前完成。predicate panic 不认领索引；writer 放弃消耗 generation，在完整版本循环前不重新发布已摘下的旧完整 id；forget(writer) 只泄漏空槽，独占整理可回收。默认与 rc 均显式使用现有 SegmentedArr，增长不搬迁已分配槽；rc 的原子字段仍为单线程后端，表不实现 Sync。
+新索引通过 `AtomicU32::try_update` 饱和认领：回调先检查上限与 predicate，返回 Some(index+1) 并成功推进高水位后，才分配稳定空壳。高水位内暂时可能有尚未分配的槽位，不能仅凭 index < max 使用无检查访问。所有键转换/校验在写 T 之前完成。predicate panic 不认领索引；writer 放弃消耗 generation，在完整版本循环前不重新发布已摘下的旧完整 id；forget(writer) 只泄漏空槽，独占整理可回收。
 
+底层使用 `pi_arr::Arr`（`pi_arr` 0.35）。预分配的连续前缀和按需分配的桶都由独立的堆存储持有，共享增长不搬迁已分配槽。首次分配桶时用互斥锁串行化，并在空槽壳全部初始化后发布桶；只有槽表发布 LIVE 后，读者才能访问 `T`。
 
 ## 版本保留位与回绕
 
@@ -74,11 +75,11 @@ shrink_to_fit 保留尾部空闲槽的版本和 bits；shrink_to_last_occupied �
 
 | 接口 | 返回/行为 |
 | --- | --- |
-| get | Option<(&T, &ShareU64)> |
-| get_mut | Option<(&mut T, &mut ShareU64)> |
-| unsafe get_shared | Option<(&mut T, &ShareU64)> |
+| get | Option<(&T, &AtomicU64)> |
+| get_mut | Option<(&mut T, &mut AtomicU64)> |
+| unsafe get_shared | Option<(&mut T, &AtomicU64)> |
 | get_unchecked / get_unchecked_mut / get_shared_unchecked | 对应引用对，跳过键验证 |
-| iter / iter_mut | (K, (&T, &ShareU64)) / (K, (&mut T, &mut ShareU64)) |
+| iter / iter_mut | (K, (&T, &AtomicU64)) / (K, (&mut T, &mut AtomicU64)) |
 | Index / IndexMut | 只返回 T；无效键 panic |
 | insert / insert_with_link / set / set_with_link | 返回 K，默认 link=0；set 为独占别名 |
 | insert_with_key | 将预定 K 传给 FnOnce(K) -> T，提交后返回 K；键在回调期间尚未 LIVE |
@@ -99,9 +100,11 @@ shrink_to_fit 保留尾部空闲槽的版本和 bits；shrink_to_last_occupied �
 | shrink_to_last_occupied | &mut self；截尾并重建存储和空闲链，丢弃被截槽版本及 bits，地址可能变化 |
 | alloc_count / free_count | 始终提供，累计 usize 模计数 |
 
+从 2.2.1 起，槽的原子字段使用标准库类型，`pi_arr` 升级至 0.35，不再直接或传递依赖 `pi_share`。显式引用 `pi_slot::ShareU64` 的代码请改用 `std::sync::atomic::AtomicU64`；曾启用 `rc` 的下游请从 Cargo 特性列表中移除它。
+
 没有 get_live/try_retire/reclaim，也不提供 EBR。安全删除需 &mut self；unsafe 删除前全部 T/link 引用须终止，排除冲突扫描和操作，跨线程须外部同步。永久 link 不是允许用户引用跨复用的许可。仅 T 的共享修改可与纯原子 link 操作共存；with_link 替换另须排除并发用户 link 操作。引用对不是把 separate fields 强转为 tuple。
 
-SlotMap Drop 先撤销 LIVE、移出 T，逐值 catch_unwind 清理全部实际分配槽，最后恢复首个 panic。次级 panic payload 有意 forget，防止其析构再次 panic。Slot Drop 只处理残余 LIVE T，link 由普通字段 drop glue 清理，不能手动再 drop link。
+SlotMap Drop 先撤销 LIVE、移出 T，逐值 catch_unwind 清理全部实际分配槽，最后恢复首个 panic。次级 panic payload 有意 forget，防止其析构再次 panic。由 `Arr` 回收前缀和桶；Slot Drop 只处理残余 LIVE T，已清除 LIVE 的槽不会重复析构 T。
 
 ## GuardedSlotMap
 
@@ -117,10 +120,10 @@ SlotMap Drop 先撤销 LIVE、移出 T，逐值 catch_unwind 清理全部实际�
 
 ## 验证
 
-本轮实际运行 `cargo fmt --all -- --check`、默认及 rc 的 `cargo check --all-targets`，均通过；默认 `cargo test` debug 通过 80 项（21 unit + 14 guarded + 1 types + 35 slot_map + 9 doc），`cargo test --features rc` debug 通过 73 项（20 + 11 + 1 + 32 + 9），均无 warning、0 failed、0 ignored。本轮未运行 release；既有 release 与 mutation 结果仅为历史证据。
+本次迁移通过 `cargo check --all-targets`、`cargo fmt --all -- --check`、`cargo test` 和 `cargo test --release`；debug/release 各 81 项（21 unit + 14 guarded + 1 types + 36 slot_map + 9 doc），无失败或忽略项。`cargo tree --all-features` 确认实际解析到 `pi_arr 0.35.0` 和 `pi_buckets 0.6.0`，无 `pi_share`。
 
 现有公开行为用例与私有定点测试不等于全部并发时点已测：`ClaimBeforeCas` 仅用于 `claim_metadata`；底层 `SlotMap::compare_exchange_bits` 在键回调完成、定位槽后到强 CAS 前的临界窗口仍缺确定性测试，键回调重入不能替代它。十组行为验收、已落实测试与待补要求见 design/guarded-slot-map/design.md。
 
-TSan **尚未验证**：当前 Windows 不支持，WSL disabled、Docker 不存在。现有脚本仅实测了 `bash -n scripts/test-tsan.sh` 和 Windows 环境保护退出码 2，不能据此称 TSan 通过。须在真实 Linux x86_64（具备 rustup、cc 及脚本所需工具）执行 `bash scripts/test-tsan.sh`；脚本使用固定 nightly 与 `-Zbuild-std` 插桩标准库及目标侧 Rust 依赖，在默认配置 debug/release 下运行 `--lib`、`guarded`、`slot_map`，以超时、严格测试 summary 校验和同步日志确认执行，日志位于 `target/tsan/run-*`。
+TSan **尚未运行**；本次只执行了 `bash -n scripts/test-tsan.sh`。实际验证需在 x86_64 Linux 上安装 rustup、cc 等脚本所需工具，先用 `cargo generate-lockfile` 生成本地锁文件（脚本使用 `--locked`），再执行 `bash scripts/test-tsan.sh`。脚本使用固定 nightly 和 `-Zbuild-std` 对标准库及目标侧 Rust 依赖插桩，在 debug/release 下运行 `--lib`、`guarded`、`slot_map`，校验必跑用例与测试结果，日志位于 `target/tsan/run-*`。
 
 design/guarded-slot-map/design-check.json 是历史设计阶段证据，不能代表当前实现新鲜度。
